@@ -1,0 +1,50 @@
+name: Build CYD firmware
+
+# Runs entirely on GitHub's cloud runners - no local PC resources needed.
+# Trigger manually from the Actions tab, or automatically on every push.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "**" ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [esp32-cyd, esp32-cyd-hat, esp32-e32r28t, esp32-cyd-35]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PlatformIO
+        run: pip install -U platformio
+
+      - name: Build firmware (${{ matrix.env }})
+        run: pio run -e ${{ matrix.env }}
+
+      - name: Merge into a single flashable .bin
+        run: |
+          cd .pio/build/${{ matrix.env }}
+          pio pkg exec -- esptool.py --chip esp32 merge_bin \
+            -o ${{ matrix.env }}-merged.bin \
+            --flash_mode dio --flash_freq 40m --flash_size 4MB \
+            0x1000 bootloader.bin \
+            0x8000 partitions.bin \
+            0x10000 firmware.bin
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.env }}-firmware
+          path: |
+            .pio/build/${{ matrix.env }}/${{ matrix.env }}-merged.bin
+            .pio/build/${{ matrix.env }}/firmware.bin
+            .pio/build/${{ matrix.env }}/bootloader.bin
+            .pio/build/${{ matrix.env }}/partitions.bin
