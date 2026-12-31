@@ -265,34 +265,39 @@ static void webUiHandleReboot() {
 
 // Set by the HTTP handlers below, acted on from webUIScreen()'s own loop
 // (where the TFT screen and the IP address needed to redraw it are in
-// scope) rather than from inside the handler itself.
-static volatile int webUiNrf24Action = 0;   // 0 = none, 1 = start requested, 2 = stop requested
-static bool webUiNrf24ScannerActive = false;
+// scope) rather than from inside the handler itself. One byte covering
+// both "what's requested" and "is it running" instead of two separate
+// variables, to keep this feature's static RAM footprint minimal.
+#define NRF24_STATE_IDLE          0
+#define NRF24_STATE_START_PENDING 1
+#define NRF24_STATE_RUNNING       2
+#define NRF24_STATE_STOP_PENDING  3
+static volatile uint8_t webUiNrf24State = NRF24_STATE_IDLE;
 
 static void webUiHandleNrf24ScannerStart() {
     webUiHitCount++;
-    if (webUiNrf24ScannerActive) {
+    if (webUiNrf24State == NRF24_STATE_RUNNING) {
         webUiServer->send(200, "text/plain", "already running");
         return;
     }
-    webUiNrf24Action = 1;
+    webUiNrf24State = NRF24_STATE_START_PENDING;
     webUiServer->send(200, "text/plain", "starting");
 }
 
 static void webUiHandleNrf24ScannerStop() {
     webUiHitCount++;
-    if (!webUiNrf24ScannerActive) {
+    if (webUiNrf24State != NRF24_STATE_RUNNING) {
         webUiServer->send(200, "text/plain", "already stopped");
         return;
     }
-    webUiNrf24Action = 2;
+    webUiNrf24State = NRF24_STATE_STOP_PENDING;
     webUiServer->send(200, "text/plain", "stopping");
 }
 
 static void webUiHandleNrf24ScannerData() {
     webUiHitCount++;
 
-    if (!webUiNrf24ScannerActive) {
+    if (webUiNrf24State != NRF24_STATE_RUNNING) {
         webUiServer->send(200, "application/json", "{\"active\":false}");
         return;
     }
@@ -361,9 +366,10 @@ static void webUiDrawRunningScreen(const IPAddress &ip) {
     tft.print(ip);
     tft.print("/");
 
-    tft.setTextColor(webUiNrf24ScannerActive ? HALEHOUND_GREEN : HALEHOUND_GUNMETAL, TFT_BLACK);
+    bool nrf24Running = (webUiNrf24State == NRF24_STATE_RUNNING);
+    tft.setTextColor(nrf24Running ? HALEHOUND_GREEN : HALEHOUND_GUNMETAL, TFT_BLACK);
     tft.setCursor(SCALE_X(20), WU_LINE4_Y + SCALE_H(14));
-    tft.print(webUiNrf24ScannerActive ? "NRF24 Scanner: RUNNING" : "NRF24 Scanner: idle");
+    tft.print(nrf24Running ? "NRF24 Scanner: RUNNING" : "NRF24 Scanner: idle");
 
     drawCenteredText(WU_HINT_Y, "Connect a phone/laptop to that WiFi,", HALEHOUND_GUNMETAL, 1);
     drawCenteredText(WU_HINT_Y + SCALE_H(12), "then open the address above.", HALEHOUND_GUNMETAL, 1);
@@ -443,8 +449,7 @@ void webUIScreen() {
 
     webUiRebootRequested = false;
 
-    webUiNrf24Action = 0;
-    webUiNrf24ScannerActive = false;
+    webUiNrf24State = NRF24_STATE_IDLE;
 
     webUiServer = new WebServer(80);
     webUiServer->on("/api/status", HTTP_GET, webUiHandleStatus);
@@ -478,15 +483,13 @@ void webUIScreen() {
         // UI, so redraw the Web UI's own screen right after to reclaim it —
         // this device isn't driving Scanner::scannerLoop(), so its screen
         // would otherwise sit static with the Scanner's initial frame.
-        if (webUiNrf24Action == 1) {
+        if (webUiNrf24State == NRF24_STATE_START_PENDING) {
             Scanner::scannerSetup();
-            webUiNrf24ScannerActive = true;
-            webUiNrf24Action = 0;
+            webUiNrf24State = NRF24_STATE_RUNNING;
             webUiDrawRunningScreen(ip);
-        } else if (webUiNrf24Action == 2) {
+        } else if (webUiNrf24State == NRF24_STATE_STOP_PENDING) {
             Scanner::cleanup();
-            webUiNrf24ScannerActive = false;
-            webUiNrf24Action = 0;
+            webUiNrf24State = NRF24_STATE_IDLE;
             webUiDrawRunningScreen(ip);
         }
 
@@ -513,9 +516,9 @@ void webUIScreen() {
 
     // Make sure a still-running NRF24 Core 0 task is properly stopped
     // (and the shared SPI mutex released) before tearing anything else down.
-    if (webUiNrf24ScannerActive) {
+    if (webUiNrf24State == NRF24_STATE_RUNNING) {
         Scanner::cleanup();
-        webUiNrf24ScannerActive = false;
+        webUiNrf24State = NRF24_STATE_IDLE;
     }
 
     // Stop serving — the AP coming down makes the server unreachable even

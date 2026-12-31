@@ -25,13 +25,17 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
-// Function-local static: this toolchain (GCC, C++11) guarantees thread-safe
-// one-time initialization of function-local statics ("magic statics"), so
-// whichever core calls this first creates the mutex exactly once, safely,
-// with no separate init step needed anywhere else in the firmware.
+// Defined once in spi_bus_lock.cpp as a plain global, constructed before
+// setup()/loop() ever runs. Deliberately NOT a function-local static here:
+// those need a compiler-generated thread-safety "guard" variable on top of
+// the handle itself (to protect against two threads racing to construct it
+// on first call), which costs extra bytes of .bss for no real benefit —
+// a global constructor runs once, single-threaded, before any task
+// (including both NRF24 Core 0 tasks and the Web UI) starts.
+extern SemaphoreHandle_t g_spiBusMutex;
+
 inline SemaphoreHandle_t spiBusMutex() {
-    static SemaphoreHandle_t m = xSemaphoreCreateMutex();
-    return m;
+    return g_spiBusMutex;
 }
 
 #endif // SPI_BUS_LOCK_H
