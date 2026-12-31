@@ -14,6 +14,8 @@
 #include "touch_buttons.h"
 #include "icon.h"
 #include "spi_manager.h"
+#include "spi_bus_lock.h"
+#include "nrf24_attacks.h"
 #include <SPI.h>
 #include <SD.h>
 #include <WiFi.h>
@@ -61,17 +63,24 @@ static volatile uint32_t webUiHitCount = 0;
 // ═══════════════════════════════════════════════════════════════════════════
 
 static bool webUiMountSD() {
+    // Wait longer here — this only happens once, when the Web UI starts
+    if (xSemaphoreTake(spiBusMutex(), pdMS_TO_TICKS(1000)) != pdTRUE) {
+        return false;  // an NRF24 module is already holding the bus
+    }
+
     spiDeselect();
     pinMode(SD_CS, OUTPUT);
     digitalWrite(SD_CS, HIGH);
 
-    if (!SD.begin(SD_CS)) {
+    bool ok = SD.begin(SD_CS);
+    if (!ok) {
         SPI.begin(18, 19, 23, SD_CS);
-        if (!SD.begin(SD_CS, SPI, 4000000)) {
-            return false;
-        }
+        ok = SD.begin(SD_CS, SPI, 4000000);
     }
-    return SD.exists(WEBUI_SD_ROOT "/index.html");
+    if (ok) ok = SD.exists(WEBUI_SD_ROOT "/index.html");
+
+    xSemaphoreGive(spiBusMutex());
+    return ok;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -99,7 +108,17 @@ static void webUiHandleFile() {
 
     String path = String(WEBUI_SD_ROOT) + uri;
 
+    // An NRF24 module (Scanner, etc.) holds this same bus for its whole
+    // session — if it's running right now, say so plainly instead of
+    // hanging the request or racing the SPI lines.
+    if (xSemaphoreTake(spiBusMutex(), pdMS_TO_TICKS(300)) != pdTRUE) {
+        webUiServer->send(503, "text/plain",
+            "503 — SD card busy: an NRF24 module is actively using the shared SPI bus. Try again in a moment.");
+        return;
+    }
+
     if (!SD.exists(path)) {
+        xSemaphoreGive(spiBusMutex());
         webUiServer->send(404, "text/plain",
             "404 — not found on SD card: " + path +
             "\nMake sure your web UI files are under " WEBUI_SD_ROOT "/ on the SD card root.");
@@ -108,12 +127,14 @@ static void webUiHandleFile() {
 
     File f = SD.open(path, FILE_READ);
     if (!f) {
+        xSemaphoreGive(spiBusMutex());
         webUiServer->send(500, "text/plain", "500 — could not open file on SD card");
         return;
     }
 
     webUiServer->streamFile(f, webUiContentType(path));
     f.close();
+    xSemaphoreGive(spiBusMutex());
 }
 
 // Rejects anything that isn't a plain absolute path, and specifically blocks
@@ -139,8 +160,15 @@ static void webUiHandleListFiles() {
         return;
     }
 
+    if (xSemaphoreTake(spiBusMutex(), pdMS_TO_TICKS(300)) != pdTRUE) {
+        webUiServer->send(503, "application/json",
+            "{\"error\":\"SD card busy - an NRF24 module is active\"}");
+        return;
+    }
+
     File root = SD.open(dir);
     if (!root || !root.isDirectory()) {
+        xSemaphoreGive(spiBusMutex());
         webUiServer->send(404, "application/json", "{\"error\":\"not a directory\"}");
         if (root) root.close();
         return;
@@ -164,6 +192,7 @@ static void webUiHandleListFiles() {
     }
     out += "]}";
     root.close();
+    xSemaphoreGive(spiBusMutex());
 
     webUiServer->send(200, "application/json", out);
 }
@@ -183,13 +212,22 @@ static void webUiHandleDownload() {
         webUiServer->send(400, "text/plain", "bad path");
         return;
     }
+
+    if (xSemaphoreTake(spiBusMutex(), pdMS_TO_TICKS(300)) != pdTRUE) {
+        webUiServer->send(503, "text/plain",
+            "503 — SD card busy: an NRF24 module is actively using the shared SPI bus. Try again in a moment.");
+        return;
+    }
+
     if (!SD.exists(path)) {
+        xSemaphoreGive(spiBusMutex());
         webUiServer->send(404, "text/plain", "not found: " + path);
         return;
     }
 
     File f = SD.open(path, FILE_READ);
     if (!f || f.isDirectory()) {
+        xSemaphoreGive(spiBusMutex());
         webUiServer->send(400, "text/plain", "not a file");
         if (f) f.close();
         return;
@@ -202,6 +240,7 @@ static void webUiHandleDownload() {
     webUiServer->sendHeader("Content-Disposition", "attachment; filename=\"" + name + "\"");
     webUiServer->streamFile(f, "application/octet-stream");
     f.close();
+    xSemaphoreGive(spiBusMutex());
 }
 
 // Real control #3: reboot the device from the browser. The response is sent
@@ -213,6 +252,67 @@ static void webUiHandleReboot() {
     webUiHitCount++;
     webUiServer->send(200, "text/plain", "Rebooting...");
     webUiRebootRequested = true;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// NRF24 2.4GHz SCANNER — runs on its own Core 0 FreeRTOS task (see
+// nrf24_attacks.cpp). It is physically separate hardware from the ESP32's
+// own WiFi radio, so unlike WiFi scanning/attacks, this can run at the same
+// time as the Web UI without killing the browser's connection. The only
+// real risk is the shared physical SPI bus with the SD card, which
+// spi_bus_lock.h's mutex now guards on both sides.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Set by the HTTP handlers below, acted on from webUIScreen()'s own loop
+// (where the TFT screen and the IP address needed to redraw it are in
+// scope) rather than from inside the handler itself.
+static volatile int webUiNrf24Action = 0;   // 0 = none, 1 = start requested, 2 = stop requested
+static bool webUiNrf24ScannerActive = false;
+
+static void webUiHandleNrf24ScannerStart() {
+    webUiHitCount++;
+    if (webUiNrf24ScannerActive) {
+        webUiServer->send(200, "text/plain", "already running");
+        return;
+    }
+    webUiNrf24Action = 1;
+    webUiServer->send(200, "text/plain", "starting");
+}
+
+static void webUiHandleNrf24ScannerStop() {
+    webUiHitCount++;
+    if (!webUiNrf24ScannerActive) {
+        webUiServer->send(200, "text/plain", "already stopped");
+        return;
+    }
+    webUiNrf24Action = 2;
+    webUiServer->send(200, "text/plain", "stopping");
+}
+
+static void webUiHandleNrf24ScannerData() {
+    webUiHitCount++;
+
+    if (!webUiNrf24ScannerActive) {
+        webUiServer->send(200, "application/json", "{\"active\":false}");
+        return;
+    }
+
+    bool found = Scanner::isInitialized();
+    int n = Scanner::getNumChannels();
+
+    // n is a fixed, small constant (85 channels) from the firmware itself,
+    // not user input, so a stack buffer sized for it is safe.
+    String out = "{\"active\":true,\"found\":";
+    out += found ? "true" : "false";
+    out += ",\"channels\":[";
+    out.reserve(out.length() + n * 4 + 8);
+    for (int i = 0; i < n; i++) {
+        if (i > 0) out += ",";
+        out += String((unsigned)Scanner::getChannelLevel(i));
+    }
+    out += "]}";
+
+    webUiServer->send(200, "application/json", out);
 }
 
 // Live status JSON polled by the dashboard's JS for the "live" stat cards.
@@ -260,6 +360,10 @@ static void webUiDrawRunningScreen(const IPAddress &ip) {
     tft.print("http://");
     tft.print(ip);
     tft.print("/");
+
+    tft.setTextColor(webUiNrf24ScannerActive ? HALEHOUND_GREEN : HALEHOUND_GUNMETAL, TFT_BLACK);
+    tft.setCursor(SCALE_X(20), WU_LINE4_Y + SCALE_H(14));
+    tft.print(webUiNrf24ScannerActive ? "NRF24 Scanner: RUNNING" : "NRF24 Scanner: idle");
 
     drawCenteredText(WU_HINT_Y, "Connect a phone/laptop to that WiFi,", HALEHOUND_GUNMETAL, 1);
     drawCenteredText(WU_HINT_Y + SCALE_H(12), "then open the address above.", HALEHOUND_GUNMETAL, 1);
@@ -339,11 +443,17 @@ void webUIScreen() {
 
     webUiRebootRequested = false;
 
+    webUiNrf24Action = 0;
+    webUiNrf24ScannerActive = false;
+
     webUiServer = new WebServer(80);
     webUiServer->on("/api/status", HTTP_GET, webUiHandleStatus);
     webUiServer->on("/api/files", HTTP_GET, webUiHandleListFiles);
     webUiServer->on("/download", HTTP_GET, webUiHandleDownload);
     webUiServer->on("/api/reboot", HTTP_POST, webUiHandleReboot);
+    webUiServer->on("/api/nrf24/scanner/start", HTTP_POST, webUiHandleNrf24ScannerStart);
+    webUiServer->on("/api/nrf24/scanner/stop", HTTP_POST, webUiHandleNrf24ScannerStop);
+    webUiServer->on("/api/nrf24/scanner/data", HTTP_GET, webUiHandleNrf24ScannerData);
     webUiServer->onNotFound(webUiHandleFile);
     webUiServer->begin();
 
@@ -361,6 +471,23 @@ void webUIScreen() {
         if (webUiRebootRequested) {
             delay(300);   // give the HTTP response time to actually reach the browser
             ESP.restart();
+        }
+
+        // Act on an NRF24 start/stop request from the browser. Scanner::
+        // setup()/cleanup() each paint the physical screen with their own
+        // UI, so redraw the Web UI's own screen right after to reclaim it —
+        // this device isn't driving Scanner::scannerLoop(), so its screen
+        // would otherwise sit static with the Scanner's initial frame.
+        if (webUiNrf24Action == 1) {
+            Scanner::scannerSetup();
+            webUiNrf24ScannerActive = true;
+            webUiNrf24Action = 0;
+            webUiDrawRunningScreen(ip);
+        } else if (webUiNrf24Action == 2) {
+            Scanner::cleanup();
+            webUiNrf24ScannerActive = false;
+            webUiNrf24Action = 0;
+            webUiDrawRunningScreen(ip);
         }
 
         if (isBackButtonTapped() || buttonPressed(BTN_BACK) || buttonPressed(BTN_BOOT)) {
@@ -382,6 +509,13 @@ void webUIScreen() {
         }
 
         delay(2);
+    }
+
+    // Make sure a still-running NRF24 Core 0 task is properly stopped
+    // (and the shared SPI mutex released) before tearing anything else down.
+    if (webUiNrf24ScannerActive) {
+        Scanner::cleanup();
+        webUiNrf24ScannerActive = false;
     }
 
     // Stop serving — the AP coming down makes the server unreachable even

@@ -48,6 +48,13 @@ bool isExitRequested();
 // Cleanup
 void cleanup();
 
+// Headless query API — for callers (like the Web UI) that start the
+// scanner via scannerSetup() but drive their own loop instead of calling
+// scannerLoop(), which only handles the on-device touch UI and redraw.
+bool isInitialized();            // true once NRF24 hardware was found and the Core 0 scan task is running
+int getNumChannels();            // number of channels in the scan (SCAN_CHANNELS)
+uint8_t getChannelLevel(int ch); // smoothed carrier-detect level (0-125) for one channel
+
 }  // namespace Scanner
 
 // ═══════════════════════════════════════════════════════════════════════════

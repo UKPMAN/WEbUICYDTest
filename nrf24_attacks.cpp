@@ -21,6 +21,7 @@
 #include "touch_buttons.h"
 #include "utils.h"
 #include "icon.h"
+#include "spi_bus_lock.h"
 #include <SPI.h>
 
 // Free Fonts are already included via TFT_eSPI when LOAD_GFXFF is enabled
@@ -303,6 +304,12 @@ static int scannerSkullFrame = 0;
 // ═══════════════════════════════════════════════════════════════════════════
 
 static void scanTask(void* param) {
+    // Hold the shared SPI bus mutex for this whole task's lifetime — it
+    // reconfigures the physical bus below and keeps it reconfigured until
+    // it exits, so Core 1 (Web UI / SD access) must wait for the full
+    // session rather than individual transactions. See spi_bus_lock.h.
+    xSemaphoreTake(spiBusMutex(), portMAX_DELAY);
+
     // Reinit SPI on Core 0 — take ownership from Core 1
     SPI.end();
     delay(5);
@@ -357,6 +364,7 @@ static void scanTask(void* param) {
 
     scanTaskHandle = NULL;
     scanTaskDone = true;
+    xSemaphoreGive(spiBusMutex());  // release the bus back to Core 1
     vTaskDelete(NULL);
 }
 
@@ -755,6 +763,19 @@ void cleanup() {
     exitRequested = false;
     scanner_initialized = false;
     uiDrawn = false;
+}
+
+bool isInitialized() {
+    return scanner_initialized;
+}
+
+int getNumChannels() {
+    return SCAN_CHANNELS;
+}
+
+uint8_t getChannelLevel(int ch) {
+    if (ch < 0 || ch >= SCAN_CHANNELS) return 0;
+    return scanChannel[ch];
 }
 
 }  // namespace Scanner
